@@ -1,0 +1,6 @@
+{
+  "name": "Doc Scanner",
+  "description": "Mobile-first dark mode document scanner PWA with camera scanning, smart modes, folders, signatures, QR tools, and multi-page PDF export.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
