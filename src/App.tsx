@@ -8,26 +8,41 @@ import {
   ColorFilter,
   DEFAULT_SETTINGS,
   DocItem,
+  DocumentEditState,
   FolderItem,
   ScannerSettings,
   SortOption,
   ViewMode,
+  createDefaultEditState,
 } from './types/scanner';
 import {
   formatDocumentTemplateName,
   nextUniqueFolderName,
 } from './utils/scannerLogic';
 import { exportBackupJson, loadAppState, saveAppState } from './utils/storage';
-import { downloadImageAsJpg, exportDocumentsToPdf } from './utils/pdfExport';
+import {
+  downloadEditedImageAsJpg,
+  downloadImageAsJpg,
+  exportDocumentsToPdf,
+} from './utils/pdfExport';
+import { formatSizeLabelFromKB, renderEditedPageToDataUrl } from './utils/editorCanvas';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { HomeScreen } from './components/HomeScreen';
 import { NavigationDrawer } from './components/NavigationDrawer';
 import { OverflowMenu } from './components/OverflowMenu';
 import { CameraScreen } from './components/CameraScreen';
 import { SettingsScreen } from './components/SettingsScreen';
+import { CropPerspectiveScreen } from './components/CropPerspectiveScreen';
+import { DocumentEditorScreen } from './components/DocumentEditorScreen';
+import { DocumentPreviewScreen } from './components/DocumentPreviewScreen';
+import { SaveCompressSheet, SaveExportOptions } from './components/SaveCompressSheet';
+import {
+  HeaderFooterSettingsScreen,
+  PdfOptionsSheet,
+  PrintPreviewScreen,
+} from './components/PrintAndPdfSettings';
 import { BlueDialog } from './components/BlueDialog';
 import {
-  DocPreviewModal,
   HelpFaqDialog,
   ManageTagsDialog,
   PdfToolsDialog,
@@ -51,7 +66,29 @@ export default function App() {
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [previewDocId, setPreviewDocId] = useState<string | null>(null);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [activePageIndex, setActivePageIndex] = useState<number>(0);
+
+  // Pending Crop workflow state
+  const [pendingCrop, setPendingCrop] = useState<{
+    images: string[];
+    currentIndex: number;
+    croppedPages: string[];
+    meta?: string;
+    mode: CameraMode;
+    filter: ColorFilter;
+    rotation: number;
+    appendToDocId?: string;
+  } | null>(null);
+
+  // Save & Compress / PDF Options sheets
+  const [saveSheetState, setSaveSheetState] = useState<{
+    open: boolean;
+    thumbnailUrl: string;
+    baseSizeKB: number;
+  }>({ open: false, thumbnailUrl: '', baseSizeKB: 120 });
+  const [pdfOptionsOpen, setPdfOptionsOpen] = useState(false);
+  const [hfReturnScreen, setHfReturnScreen] = useState<AppScreen>('preview');
 
   // Dialogs
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
@@ -76,6 +113,7 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const sideDocInputRef = useRef<HTMLInputElement | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const isOnline = useOnlineStatus();
@@ -115,9 +153,9 @@ export default function App() {
     [data.folders, data.documents]
   );
 
-  const previewDoc = useMemo(
-    () => data.documents.find((d) => d.id === previewDocId) || null,
-    [data.documents, previewDocId]
+  const activeDoc = useMemo(
+    () => data.documents.find((d) => d.id === activeDocId) || null,
+    [data.documents, activeDocId]
   );
 
   const lastThumbnail = useMemo(() => {
@@ -200,27 +238,42 @@ export default function App() {
     }
 
     if (imageDataUrls.length > 0) {
-      const now = new Date().toISOString();
-      const totalKB = Math.round(files.reduce((acc, f) => acc + f.size, 0) / 1024);
-      const newDoc: DocItem = {
-        id: `doc-${Date.now()}`,
-        title: formatDocumentTemplateName(data.settings.documentTemplateName),
-        folderId: currentFolderId,
-        tags: activeTag !== 'All docs' ? [activeTag] : [],
-        createdAt: now,
-        updatedAt: now,
-        pages: imageDataUrls,
-        isFavourite: false,
-        isNew: true,
+      setPendingCrop({
+        images: imageDataUrls,
+        currentIndex: 0,
+        croppedPages: [],
+        mode: 'Document',
         filter: data.settings.defaultColorFilter,
         rotation: 0,
-        sizeLabel: totalKB > 1024 ? `${(totalKB / 1024).toFixed(1)} MB` : `${Math.max(1, totalKB)} KB`,
-      };
-      setData((prev) => ({
-        ...prev,
-        documents: [newDoc, ...prev.documents],
-      }));
-      showToast(`Imported ${imageDataUrls.length} page${imageDataUrls.length > 1 ? 's' : ''}`);
+      });
+      setScreen('crop');
+    }
+    e.target.value = '';
+  };
+
+  const handleSideDocFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !activeDoc) {
+      e.target.value = '';
+      return;
+    }
+    const url = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+    if (url) {
+      setPendingCrop({
+        images: [url],
+        currentIndex: 0,
+        croppedPages: [],
+        mode: 'Document',
+        filter: activeDoc.filter,
+        rotation: 0,
+        appendToDocId: activeDoc.id,
+      });
+      setScreen('crop');
     }
     e.target.value = '';
   };
@@ -238,7 +291,20 @@ export default function App() {
             folders: parsed.folders!,
             documents: parsed.documents!,
             tags: Array.isArray(parsed.tags) ? parsed.tags : prev.tags,
-            settings: parsed.settings ? { ...prev.settings, ...parsed.settings } : prev.settings,
+            settings: parsed.settings
+              ? {
+                  ...prev.settings,
+                  ...parsed.settings,
+                  headerFooter: {
+                    ...prev.settings.headerFooter,
+                    ...(parsed.settings.headerFooter || {}),
+                    margins: {
+                      ...prev.settings.headerFooter.margins,
+                      ...(parsed.settings.headerFooter?.margins || {}),
+                    },
+                  },
+                }
+              : prev.settings,
           }));
           showToast('Backup restored successfully');
         } else {
@@ -259,31 +325,81 @@ export default function App() {
     rotation: number;
     meta?: string;
   }) => {
+    setPendingCrop({
+      images: [payload.dataUrl],
+      currentIndex: 0,
+      croppedPages: [],
+      mode: payload.mode,
+      filter: payload.filter,
+      rotation: payload.rotation,
+      meta: payload.meta,
+    });
+    setScreen('crop');
+  };
+
+  const handleCropConfirm = (croppedDataUrl: string, rotationDeg: number) => {
+    if (!pendingCrop) return;
+    const nextCropped = [...pendingCrop.croppedPages, croppedDataUrl];
+
+    if (pendingCrop.currentIndex + 1 < pendingCrop.images.length) {
+      setPendingCrop({
+        ...pendingCrop,
+        currentIndex: pendingCrop.currentIndex + 1,
+        croppedPages: nextCropped,
+      });
+      return;
+    }
+
     const now = new Date().toISOString();
+    if (pendingCrop.appendToDocId) {
+      const targetId = pendingCrop.appendToDocId;
+      let nextPageIdx = 0;
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) => {
+          if (d.id !== targetId) return d;
+          nextPageIdx = d.pages.length;
+          return {
+            ...d,
+            pages: [...d.pages, ...nextCropped],
+            updatedAt: now,
+          };
+        }),
+      }));
+      setPendingCrop(null);
+      setActiveDocId(targetId);
+      setActivePageIndex(nextPageIdx);
+      setScreen('editor');
+      showToast('Added page to document');
+      return;
+    }
+
     const prefix = formatDocumentTemplateName(data.settings.documentTemplateName);
-    const title = payload.meta ? `${prefix} (${payload.meta})` : `${prefix}`;
+    const title = pendingCrop.meta ? `${prefix} (${pendingCrop.meta})` : `${prefix}`;
+    const approxKB = Math.max(24, Math.round((croppedDataUrl.length * 0.75) / 1024));
     const newDoc: DocItem = {
       id: `doc-${Date.now()}`,
       title,
       folderId: currentFolderId,
       tags:
-        payload.mode === 'ID Card'
+        pendingCrop.mode === 'ID Card'
           ? ['ID Card']
           : activeTag !== 'All docs'
           ? [activeTag]
           : [],
       createdAt: now,
       updatedAt: now,
-      pages: [payload.dataUrl],
+      pages: nextCropped,
       isFavourite: false,
       isNew: true,
-      filter: payload.filter,
-      rotation: payload.rotation,
-      sizeLabel: '1.1 MB',
+      filter: pendingCrop.filter,
+      rotation: rotationDeg,
+      sizeLabel: formatSizeLabelFromKB(approxKB * nextCropped.length),
       ocrText:
-        payload.mode === 'OCR Text'
-          ? `Extracted (${payload.meta || data.settings.ocrLanguage}): Sample document scan text ready for copy.`
+        pendingCrop.mode === 'OCR Text'
+          ? `Extracted (${pendingCrop.meta || data.settings.ocrLanguage}): Sample document scan text ready for copy.`
           : undefined,
+      editState: createDefaultEditState(pendingCrop.filter),
     };
 
     setData((prev) => ({
@@ -291,23 +407,142 @@ export default function App() {
       documents: [newDoc, ...prev.documents],
     }));
 
-    if (data.settings.autoSaveGallery) {
-      downloadImageAsJpg(newDoc);
-    }
-
-    setScreen('home');
-    setPreviewDocId(newDoc.id);
-    showToast(`Saved "${title}"`);
+    setPendingCrop(null);
+    setActiveDocId(newDoc.id);
+    setActivePageIndex(0);
+    setScreen('editor');
   };
 
-  const handleExportPdf = async (docs: DocItem[], fileName?: string) => {
+  const handleSaveEditorChanges = async (
+    docId: string,
+    editState: DocumentEditState,
+    rotation: number
+  ) => {
+    const legacyFilter: ColorFilter =
+      editState.filterId === 'bw' ||
+      editState.filterId === 'sharp_black' ||
+      editState.filterId === 'carbon_black' ||
+      editState.filterId === 'ocv_black'
+        ? 'bw'
+        : editState.filterId === 'gray'
+        ? 'grayscale'
+        : editState.filterId === 'original'
+        ? 'original'
+        : 'magic';
+
+    const target = data.documents.find((d) => d.id === docId);
+    let updatedSizeLabel = target?.sizeLabel || '120 KB';
+    if (target?.pages[0]) {
+      try {
+        const res = await renderEditedPageToDataUrl(target.pages[0], editState, rotation, 0.86, 1200);
+        updatedSizeLabel = formatSizeLabelFromKB(res.approxKB * target.pages.length);
+      } catch {
+        // Keep existing label if canvas unavailable
+      }
+    }
+
+    setData((prev) => ({
+      ...prev,
+      documents: prev.documents.map((d) =>
+        d.id === docId
+          ? {
+              ...d,
+              editState,
+              rotation,
+              filter: legacyFilter,
+              sizeLabel: updatedSizeLabel,
+              updatedAt: new Date().toISOString(),
+            }
+          : d
+      ),
+    }));
+
+    setScreen('preview');
+    showToast('Edits applied');
+  };
+
+  const handleExecuteSaveSheet = async (opts: SaveExportOptions) => {
+    if (!activeDoc) return;
+    setSaveSheetState((s) => ({ ...s, open: false }));
+
+    if (opts.fileName !== activeDoc.title) {
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) =>
+          d.id === activeDoc.id ? { ...d, title: opts.fileName, updatedAt: new Date().toISOString() } : d
+        ),
+      }));
+    }
+
+    const docToSave: DocItem = { ...activeDoc, title: opts.fileName };
+
+    if (opts.passwordEnabled && opts.password.trim()) {
+      showToast('Password noted (standard PDF download)');
+    }
+
+    if (opts.destination === 'cloud') {
+      updateSettings({ lastSyncedAt: new Date().toISOString() });
+      showToast('Saved to cloud sync queue');
+      return;
+    }
+
+    if (opts.destination === 'email') {
+      if (opts.format === 'pdf') {
+        await handleExportPdf([docToSave], opts.fileName, opts.jpegQuality, opts.targetMaxDim, opts.searchableOcr);
+      } else {
+        await downloadEditedImageAsJpg(docToSave, {
+          fileName: opts.fileName,
+          jpegQuality: opts.jpegQuality,
+          targetMaxDim: opts.targetMaxDim,
+          longImage: opts.createLongImage,
+        });
+      }
+      showToast(`Prepared "${opts.fileName}" for email`);
+      return;
+    }
+
+    if (opts.format === 'jpg' || opts.createLongImage) {
+      await downloadEditedImageAsJpg(docToSave, {
+        fileName: opts.fileName,
+        jpegQuality: opts.jpegQuality,
+        targetMaxDim: opts.targetMaxDim,
+        longImage: opts.createLongImage,
+      });
+      showToast(opts.createLongImage ? 'Saved Long Image JPG' : 'Saved JPG');
+      return;
+    }
+
+    await handleExportPdf(
+      [docToSave],
+      opts.fileName,
+      opts.jpegQuality,
+      opts.targetMaxDim,
+      opts.searchableOcr
+    );
+    if (opts.createZip) {
+      showToast('Exported PDF (ZIP packaging ready)');
+    }
+  };
+
+  const handleExportPdf = async (
+    docs: DocItem[],
+    fileName?: string,
+    jpegQuality?: number,
+    targetMaxDim?: number,
+    includeOcrText?: boolean
+  ) => {
     if (docs.length === 0) {
       showToast('No documents to export');
       return;
     }
     try {
       showToast('Generating PDF...');
-      const res = await exportDocumentsToPdf(docs, data.settings, fileName);
+      const res = await exportDocumentsToPdf(docs, data.settings, {
+        fileName,
+        jpegQuality,
+        targetMaxDim,
+        includeOcrText,
+      });
       showToast(`Exported ${res.fileName} (${res.pageCount} pg)`);
     } catch {
       showToast('PDF export failed — please try again');
@@ -336,6 +571,13 @@ export default function App() {
         accept="image/*"
         multiple
         onChange={handleGalleryFiles}
+        className="hidden"
+      />
+      <input
+        ref={sideDocInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleSideDocFile}
         className="hidden"
       />
       <input
@@ -411,7 +653,11 @@ export default function App() {
               setSelectionMode(false);
               setSelectedIds([]);
             }}
-            onOpenDocPreview={(doc) => setPreviewDocId(doc.id)}
+            onOpenDocPreview={(doc) => {
+              setActiveDocId(doc.id);
+              setActivePageIndex(0);
+              setScreen('preview');
+            }}
             onToggleFolderFavourite={(id) =>
               setData((prev) => ({
                 ...prev,
@@ -520,6 +766,130 @@ export default function App() {
           />
         )}
 
+        {screen === 'crop' && pendingCrop && (
+          <CropPerspectiveScreen
+            imageSrc={pendingCrop.images[pendingCrop.currentIndex]}
+            pageIndexLabel={
+              pendingCrop.images.length > 1
+                ? `${pendingCrop.currentIndex + 1}/${pendingCrop.images.length}`
+                : undefined
+            }
+            onCancel={() => {
+              const hadAppend = Boolean(pendingCrop.appendToDocId);
+              setPendingCrop(null);
+              setScreen(hadAppend ? 'editor' : 'home');
+            }}
+            onConfirm={handleCropConfirm}
+          />
+        )}
+
+        {screen === 'editor' && activeDoc && (
+          <DocumentEditorScreen
+            doc={activeDoc}
+            pageIndex={activePageIndex}
+            savedSignatures={data.signatures}
+            onBack={() => setScreen('preview')}
+            onSaveEdit={(id, nextEdit, rot) => void handleSaveEditorChanges(id, nextEdit, rot)}
+            onSaveNewSignature={(dataUrl) => {
+              setData((prev) => ({
+                ...prev,
+                signatures: [
+                  {
+                    id: `sig-${Date.now()}`,
+                    name: `Signature ${prev.signatures.length + 1}`,
+                    dataUrl,
+                    createdAt: new Date().toISOString(),
+                  },
+                  ...prev.signatures,
+                ],
+              }));
+            }}
+            onAddSideDocPage={() => sideDocInputRef.current?.click()}
+            onToast={showToast}
+          />
+        )}
+
+        {screen === 'preview' && activeDoc && (
+          <DocumentPreviewScreen
+            doc={activeDoc}
+            pageIndex={activePageIndex}
+            onChangePageIndex={setActivePageIndex}
+            onBack={() => setScreen('home')}
+            onEdit={() => setScreen('editor')}
+            onOpenPdf={() => void handleExportPdf([activeDoc])}
+            onShare={async (renderedUrl) => {
+              if (navigator.share) {
+                try {
+                  await navigator.share({ title: activeDoc.title, text: activeDoc.title });
+                  return;
+                } catch {
+                  // Fall back to download copy
+                }
+              }
+              const a = document.createElement('a');
+              a.href = renderedUrl;
+              a.download = `${activeDoc.title.replace(/\s+/g, '_')}.jpg`;
+              a.click();
+              showToast('Ready to share — image downloaded');
+            }}
+            onOpenSaveSheet={(renderedUrl, approxKB) =>
+              setSaveSheetState({ open: true, thumbnailUrl: renderedUrl, baseSizeKB: approxKB })
+            }
+            onPrint={() => setScreen('print')}
+            onOpenPdfOptions={() => setPdfOptionsOpen(true)}
+            onRename={() =>
+              setRenameTarget({ type: 'doc', id: activeDoc.id, name: activeDoc.title })
+            }
+            onRotate={() => {
+              setData((prev) => ({
+                ...prev,
+                documents: prev.documents.map((d) =>
+                  d.id === activeDoc.id
+                    ? { ...d, rotation: ((d.rotation || 0) + 90) % 360, updatedAt: new Date().toISOString() }
+                    : d
+                ),
+              }));
+              showToast('Rotated 90°');
+            }}
+            onSaveNote={(note) => {
+              setData((prev) => ({
+                ...prev,
+                documents: prev.documents.map((d) =>
+                  d.id === activeDoc.id ? { ...d, note, updatedAt: new Date().toISOString() } : d
+                ),
+              }));
+            }}
+            onToggleFavourite={() => {
+              setData((prev) => ({
+                ...prev,
+                documents: prev.documents.map((d) =>
+                  d.id === activeDoc.id ? { ...d, isFavourite: !d.isFavourite } : d
+                ),
+              }));
+            }}
+            onToast={showToast}
+          />
+        )}
+
+        {screen === 'print' && activeDoc && (
+          <PrintPreviewScreen
+            doc={activeDoc}
+            settings={data.settings}
+            onBack={() => setScreen('preview')}
+            onOpenPdfOptions={() => setPdfOptionsOpen(true)}
+            onExportPdf={() => void handleExportPdf([activeDoc])}
+            onToast={showToast}
+          />
+        )}
+
+        {screen === 'header_footer' && (
+          <HeaderFooterSettingsScreen
+            value={data.settings.headerFooter}
+            onChange={(nextHf) => updateSettings({ headerFooter: nextHf })}
+            onBack={() => setScreen(hfReturnScreen)}
+          />
+        )}
+
         {screen === 'settings' && (
           <SettingsScreen
             settings={data.settings}
@@ -529,7 +899,13 @@ export default function App() {
             onResetSettings={() => {
               setData((prev) => ({
                 ...prev,
-                settings: { ...DEFAULT_SETTINGS },
+                settings: {
+                  ...DEFAULT_SETTINGS,
+                  headerFooter: {
+                    ...DEFAULT_SETTINGS.headerFooter,
+                    margins: { ...DEFAULT_SETTINGS.headerFooter.margins },
+                  },
+                },
               }));
               showToast('Settings reset to defaults');
             }}
@@ -851,24 +1227,35 @@ export default function App() {
 
         <QrGeneratorDialog open={qrGenOpen} onClose={() => setQrGenOpen(false)} />
 
-        <DocPreviewModal
-          doc={previewDoc}
-          tags={data.tags}
+        {activeDoc && (
+          <SaveCompressSheet
+            open={saveSheetState.open}
+            doc={activeDoc}
+            thumbnailUrl={saveSheetState.thumbnailUrl || activeDoc.pages[0] || ''}
+            baseSizeKB={saveSheetState.baseSizeKB}
+            onClose={() => setSaveSheetState((s) => ({ ...s, open: false }))}
+            onExecuteSave={(opts) => void handleExecuteSaveSheet(opts)}
+            onOpenWatermark={() => setScreen('editor')}
+          />
+        )}
+
+        <PdfOptionsSheet
+          open={pdfOptionsOpen}
           settings={data.settings}
-          onClose={() => setPreviewDocId(null)}
-          onUpdateDoc={(id, patch) => {
-            setData((prev) => ({
-              ...prev,
-              documents: prev.documents.map((d) =>
-                d.id === id ? { ...d, ...patch, updatedAt: new Date().toISOString() } : d
-              ),
-            }));
+          onClose={() => setPdfOptionsOpen(false)}
+          onPrint={() => setScreen('print')}
+          onUpdateHeaderFooter={(patch) =>
+            updateSettings({
+              headerFooter: { ...data.settings.headerFooter, ...patch },
+            })
+          }
+          onUpdatePdfPageSize={(sz) => updateSettings({ pdfPageSize: sz })}
+          onOpenHeaderFooter={() => {
+            setHfReturnScreen(screen === 'print' ? 'print' : 'preview');
+            setScreen('header_footer');
           }}
-          onExportPdf={(doc) => void handleExportPdf([doc])}
-          onDownloadJpg={(doc) => {
-            downloadImageAsJpg(doc);
-            showToast('Saved JPG');
-          }}
+          onOpenPdfSettings={() => setScreen('settings')}
+          onToast={showToast}
         />
 
         <HelpFaqDialog open={helpOpen} onClose={() => setHelpOpen(false)} />

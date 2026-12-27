@@ -10,11 +10,23 @@ export function loadAppState(): AppStateData {
     if (!raw) return createSeedData();
     const parsed = JSON.parse(raw) as Partial<AppStateData>;
     const seed = createSeedData();
+    const mergedSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(parsed.settings || {}),
+      headerFooter: {
+        ...DEFAULT_SETTINGS.headerFooter,
+        ...(parsed.settings?.headerFooter || {}),
+        margins: {
+          ...DEFAULT_SETTINGS.headerFooter.margins,
+          ...(parsed.settings?.headerFooter?.margins || {}),
+        },
+      },
+    };
     return {
       folders: Array.isArray(parsed.folders) ? parsed.folders : seed.folders,
       documents: Array.isArray(parsed.documents) ? parsed.documents : seed.documents,
       tags: Array.isArray(parsed.tags) && parsed.tags.length > 0 ? parsed.tags : [...DEFAULT_TAGS],
-      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+      settings: mergedSettings,
       signatures: Array.isArray(parsed.signatures) ? parsed.signatures : [],
       viewMode: parsed.viewMode || 'list',
       sortBy: parsed.sortBy || 'date_desc',

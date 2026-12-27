@@ -110,3 +110,19 @@
     animation: none;
   }
 }
+
+@media print {
+  body {
+    background: #FFFFFF !important;
+  }
+  .print-hide {
+    display: none !important;
+  }
+  .print-page {
+    box-shadow: none !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    margin: 0 !important;
+  }
+}
